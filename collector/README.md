@@ -13,87 +13,37 @@ Sin HikerAPI y sin costo.
 
 ---
 
-## Paso 1 · Token entre el colector y Cloudflare
+## Lo que necesitas antes
 
-1. Inventa una clave larga (ej. 30 letras y números al azar). La llamaremos *token*.
-2. Cloudflare → tu Worker `ig-follow-tracker` → **Configuración** → el **primer**
-   "Variables y secretos" (no el de Compilaciones) → **+ Agregar**:
-   - Tipo `Secreto`, nombre `INGEST_TOKEN`, valor tu token → **Implementar**.
-3. Si tenías `HIKERAPI_KEY`, bórrala para que no lean los dos a la vez.
+1. **Cuenta secundaria de Instagram**, creada desde el celular (nunca la principal).
+   Si puedes, úsala normal unos días antes. Desactívale la verificación en dos pasos.
+2. **Máquina gratis en Oracle Cloud:**
+   - Cuenta en https://www.oracle.com/cloud/free/ (pide tarjeta solo para verificar).
+   - Menú → **Compute → Instances → Create instance**.
+   - Image: **Canonical Ubuntu 24.04** · Shape: **VM.Standard.E2.1.Micro** (Always Free).
+   - SSH keys: **Generate a key pair for me** → descarga la clave privada → **Create**.
+   - Cuando diga *Running*, copia la **Public IP address**.
 
-## Paso 2 · Cuenta secundaria de Instagram
+## Instalar (3 comandos)
 
-1. Créala desde el celular, con un correo propio. Ponle foto y nombre.
-2. Úsala normal unos días si puedes (seguir algunas cuentas, ver historias): las
-   cuentas recién creadas que se automatizan el primer día se bloquean más.
-3. **Desactiva** la verificación en dos pasos en esa cuenta (o ten el código a mano
-   para el primer inicio de sesión).
-
-## Paso 3 · Máquina gratis en Oracle Cloud
-
-1. Crea cuenta en https://www.oracle.com/cloud/free/ (pide tarjeta para verificar;
-   el nivel *Always Free* no cobra).
-2. Menú → **Compute → Instances → Create instance**.
-   - **Image:** Canonical Ubuntu 24.04.
-   - **Shape:** `VM.Standard.E2.1.Micro` (Always Free) o `VM.Standard.A1.Flex`
-     con 1 OCPU y 6 GB (también gratis).
-   - **SSH keys:** "Generate a key pair for me" → **descarga la clave privada**.
-   - **Create**.
-3. Cuando diga *Running*, copia la **Public IP address**.
-
-## Paso 4 · Entrar a la máquina
-
-Desde tu computadora (Terminal en Mac, PowerShell en Windows), en la carpeta
-donde quedó la clave descargada:
+Entra a la máquina desde tu computadora (Terminal en Mac, PowerShell en Windows),
+en la carpeta donde quedó la clave:
 
     ssh -i ssh-key-XXXX.key ubuntu@IP_PUBLICA
 
-(En Mac/Linux, si se queja de permisos: `chmod 600 ssh-key-XXXX.key`.)
+(Mac/Linux: si se queja de permisos, `chmod 600 ssh-key-XXXX.key`.)
 
-Alternativa sin terminal: en la página de la instancia, botón **Cloud Shell** /
-**Console connection**.
+Ya dentro, pega esto (el login de GitHub te da un código para abrir en el navegador):
 
-## Paso 5 · Bajar el código
+    sudo apt-get update -qq && sudo apt-get install -y -qq gh git && gh auth login -h github.com -p https -w
 
-El repositorio es privado; se baja con GitHub CLI:
-
-    sudo apt-get update && sudo apt-get install -y gh git
-    gh auth login          # GitHub.com → HTTPS → Login with a web browser (te da un código)
     gh repo clone Eucer/ig-follow-tracker
-    cd ig-follow-tracker/collector
 
-## Paso 6 · Instalar
+    bash ig-follow-tracker/collector/install.sh
 
-    bash install.sh
-    nano .env
-
-En `.env` pon:
-
-- `TRACKER_URL` → la dirección de tu página (`https://ig-follow-tracker.xxx.workers.dev`)
-- `INGEST_TOKEN` → el token del paso 1
-- `IG_USERNAME` / `IG_PASSWORD` → la cuenta secundaria
-
-Guarda con `Ctrl+O`, Enter, y sal con `Ctrl+X`.
-
-## Paso 7 · Primer inicio de sesión
-
-    .venv/bin/python collector.py --login
-
-Si Instagram pide un código (correo o SMS), escríbelo. Si pide "¿Fuiste tú?",
-ábrelo en el celular con la cuenta secundaria, confirma y vuelve a ejecutar el comando.
-
-Prueba una vuelta:
-
-    .venv/bin/python collector.py --once
-
-Debe mostrar algo como `@westcol: 1234 seguidos, 5000000 seguidores, lista 1234`.
-
-## Paso 8 · Dejarlo corriendo solo
-
-    sudo systemctl start ig-collector
-    journalctl -u ig-collector -f      # ver lo que hace (Ctrl+C para salir)
-
-Arranca solo si la máquina se reinicia.
+El instalador te pregunta la dirección de tu página y la cuenta secundaria, genera el
+token y te dice dónde pegarlo en Cloudflare, inicia sesión en Instagram, hace una
+prueba y deja el servicio corriendo. Si tenías `HIKERAPI_KEY` en Cloudflare, bórrala.
 
 ---
 
