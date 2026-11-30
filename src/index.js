@@ -28,27 +28,100 @@ async function ensureSchema(env) {
   schemaReady = true;
 }
 
-async function fetchProfile(username) {
-  const res = await fetch(
-    `https://i.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
-    {
-      headers: {
-        'x-ig-app-id': IG_APP_ID,
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36',
-        Accept: 'application/json',
-      },
-    },
-  );
-  if (!res.ok) throw new Error(`Instagram respondió ${res.status}`);
-  const user = (await res.json())?.data?.user;
-  if (!user) throw new Error('Perfil no encontrado');
+const BROWSER_HEADERS = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+  'Accept-Language': 'en-US,en;q=0.9',
+};
+
+function fromUser(user) {
+  if (!user) return null;
   return {
     fullName: user.full_name ?? null,
-    followers: user.edge_followed_by?.count ?? 0,
-    following: user.edge_follow?.count ?? 0,
-    posts: user.edge_owner_to_timeline_media?.count ?? null,
+    followers: user.edge_followed_by?.count ?? user.follower_count ?? 0,
+    following: user.edge_follow?.count ?? user.following_count ?? 0,
+    posts: user.edge_owner_to_timeline_media?.count ?? user.media_count ?? null,
   };
+}
+
+// "1,234" -> 1234, "1.2M" -> 1200000, "35.4K" -> 35400
+function parseCount(text) {
+  const m = String(text).trim().replace(/,/g, '').match(/^([\d.]+)\s*([KMB])?$/i);
+  if (!m) return null;
+  const mult = { K: 1e3, M: 1e6, B: 1e9 }[(m[2] || '').toUpperCase()] || 1;
+  return Math.round(parseFloat(m[1]) * mult);
+}
+
+// Tres formas de leer el perfil; se usa la primera que responda.
+const STRATEGIES = [
+  {
+    name: 'api-i',
+    async run(u) {
+      const res = await fetch(`https://i.instagram.com/api/v1/users/web_profile_info/?username=${u}`, {
+        headers: { ...BROWSER_HEADERS, 'x-ig-app-id': IG_APP_ID, Accept: 'application/json' },
+      });
+      if (!res.ok) throw new Error(String(res.status));
+      return fromUser((await res.json())?.data?.user);
+    },
+  },
+  {
+    name: 'api-www',
+    async run(u) {
+      const res = await fetch(`https://www.instagram.com/api/v1/users/web_profile_info/?username=${u}`, {
+        headers: {
+          ...BROWSER_HEADERS,
+          'x-ig-app-id': IG_APP_ID,
+          'X-Requested-With': 'XMLHttpRequest',
+          Referer: `https://www.instagram.com/${u}/`,
+          Accept: '*/*',
+        },
+      });
+      if (!res.ok) throw new Error(String(res.status));
+      return fromUser((await res.json())?.data?.user);
+    },
+  },
+  {
+    name: 'html',
+    async run(u) {
+      const res = await fetch(`https://www.instagram.com/${u}/`, {
+        headers: { ...BROWSER_HEADERS, Accept: 'text/html' },
+        redirect: 'manual',
+      });
+      if (res.status !== 200) throw new Error(String(res.status));
+      const html = await res.text();
+      // Conteo exacto si viene embebido en la página
+      const exact = (key) => html.match(new RegExp(`"${key}":\\{"count":(\\d+)\\}`))?.[1];
+      if (exact('edge_follow')) {
+        return {
+          fullName: null,
+          followers: Number(exact('edge_followed_by')),
+          following: Number(exact('edge_follow')),
+          posts: exact('edge_owner_to_timeline_media') ? Number(exact('edge_owner_to_timeline_media')) : null,
+        };
+      }
+      // Si no, la descripción: "1M Followers, 1,234 Following, 567 Posts - ..."
+      const desc = html.match(/<meta[^>]+(?:property|name)="(?:og:)?description"[^>]+content="([^"]+)"/i)?.[1] ?? '';
+      const m = desc.match(/([\d.,]+[KMB]?)\s+Followers?,\s*([\d.,]+[KMB]?)\s+Following,\s*([\d.,]+[KMB]?)\s+Posts?/i);
+      if (!m) throw new Error('sin conteos');
+      const name = html.match(/<meta[^>]+property="og:title"[^>]+content="([^"(]+)/i)?.[1]?.trim() ?? null;
+      return { fullName: name, followers: parseCount(m[1]), following: parseCount(m[2]), posts: parseCount(m[3]) };
+    },
+  },
+];
+
+async function fetchProfile(username) {
+  const u = encodeURIComponent(username);
+  const failures = [];
+  for (const s of STRATEGIES) {
+    try {
+      const p = await s.run(u);
+      if (p && Number.isFinite(p.following)) return p;
+      failures.push(`${s.name}: sin datos`);
+    } catch (err) {
+      failures.push(`${s.name}: ${err.message}`);
+    }
+  }
+  throw new Error(`Instagram no respondió (${failures.join(' · ')})`);
 }
 
 async function snapshotAll(env) {
