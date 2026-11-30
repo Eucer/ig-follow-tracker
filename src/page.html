@@ -121,7 +121,7 @@ function delta(now, before) {
   return `<span class="delta ${cls} num">${d > 0 ? '+' : ''}${fmt.format(d)} · 24 h</span>`;
 }
 const ago = (ts) => {
-  if (!ts) return 'sin datos todavía';
+  if (!ts) return 'leyendo…';
   const m = Math.round((Date.now() / 1000 - ts) / 60);
   return m < 1 ? 'hace menos de 1 min' : m < 60 ? `hace ${m} min` : `hace ${Math.round(m / 60)} h`;
 };
@@ -193,6 +193,7 @@ async function loadAccounts() {
   if (!state.accounts.some((a) => a.username === state.selected)) state.selected = state.accounts[0]?.username ?? null;
   $('#admin').hidden = !r.canEdit;
   renderAccounts();
+  if (r.refreshing) setTimeout(refresh, 4000);
 }
 async function loadHistory() {
   if (!state.selected) { renderChart([]); renderChanges([]); return; }

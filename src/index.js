@@ -123,7 +123,23 @@ export default {
     }
 
     if (url.pathname === '/api/accounts' && req.method === 'GET') {
-      return json({ accounts: await listAccounts(env), canEdit: Boolean(env.ADMIN_TOKEN) });
+      const accounts = await listAccounts(env);
+      // Si alguna cuenta no tiene lectura en los últimos 4 min, lee ahora (sin esperar al cron).
+      // Como máximo una vez por minuto, para no golpear a Instagram en cada recarga.
+      const now = Math.floor(Date.now() / 1000);
+      const stale = accounts.some((a) => !a.ts || now - a.ts > 240);
+      let refreshing = false;
+      if (stale) {
+        const last = await env.DB.prepare("SELECT value FROM meta WHERE key = 'last_manual_run'").first();
+        if (!last || now - Number(last.value) > 60) {
+          await env.DB.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_manual_run', ?)")
+            .bind(String(now))
+            .run();
+          ctx.waitUntil(snapshotAll(env));
+          refreshing = true;
+        }
+      }
+      return json({ accounts, refreshing, canEdit: Boolean(env.ADMIN_TOKEN) });
     }
 
     if (url.pathname === '/api/history' && req.method === 'GET') {
