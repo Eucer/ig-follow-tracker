@@ -1,4 +1,4 @@
--- Ya aplicado en la base D1 "ig-follow-tracker". Se deja como referencia.
+-- Referencia: el Worker crea estas tablas solo (ensureSchema en src/index.js).
 CREATE TABLE IF NOT EXISTS accounts (
   username   TEXT PRIMARY KEY,
   added_at   INTEGER NOT NULL,

@@ -7,8 +7,8 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "ig-follow-tracker",
-      "database_id": "919d6b03-e753-4427-9988-2f6f4410c66a"
+      // Sin database_id: Cloudflare crea la base en tu cuenta al primer deploy
+      "database_name": "ig-follow-tracker"
     }
   ]
   // Secreto opcional para agregar/quitar cuentas desde la página:

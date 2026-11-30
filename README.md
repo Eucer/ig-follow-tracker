@@ -9,8 +9,9 @@ Cloudflare Worker que guarda cada 5 minutos los conteos públicos de Instagram
 
 Solo conteos: Instagram no muestra a quién sigue una cuenta sin iniciar sesión.
 
-La base D1 `ig-follow-tracker` ya existe en Cloudflare, con las tablas de
-`schema.sql` y `westcol` agregada. El cron `*/5 * * * *` está en `wrangler.jsonc`.
+No hay que crear nada a mano: en el primer deploy Cloudflare crea la base D1
+`ig-follow-tracker` en tu cuenta, y el Worker crea sus tablas y agrega `westcol`
+la primera vez que corre. El cron `*/5 * * * *` está en `wrangler.jsonc`.
 
 ## Publicar desde GitHub (sin terminal)
 

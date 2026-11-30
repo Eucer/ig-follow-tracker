@@ -3,6 +3,31 @@ import PAGE from './page.html';
 const IG_APP_ID = '936619743392459';
 const USER_RE = /^[a-z0-9._]{1,30}$/;
 
+const SCHEMA = [
+  'CREATE TABLE IF NOT EXISTS accounts (username TEXT PRIMARY KEY, added_at INTEGER NOT NULL, full_name TEXT, last_error TEXT)',
+  'CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, ts INTEGER NOT NULL, followers INTEGER NOT NULL, following INTEGER NOT NULL, posts INTEGER)',
+  'CREATE INDEX IF NOT EXISTS idx_snap_user_ts ON snapshots(username, ts)',
+  'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)',
+];
+const DEFAULT_ACCOUNTS = ['westcol'];
+let schemaReady = false;
+
+// Crea las tablas la primera vez y agrega las cuentas iniciales una sola vez.
+async function ensureSchema(env) {
+  if (schemaReady) return;
+  await env.DB.batch(SCHEMA.map((sql) => env.DB.prepare(sql)));
+  const seeded = await env.DB.prepare("SELECT value FROM meta WHERE key = 'seeded'").first();
+  if (!seeded) {
+    await env.DB.batch([
+      ...DEFAULT_ACCOUNTS.map((u) =>
+        env.DB.prepare('INSERT OR IGNORE INTO accounts (username, added_at) VALUES (?, unixepoch())').bind(u),
+      ),
+      env.DB.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('seeded', '1')"),
+    ]);
+  }
+  schemaReady = true;
+}
+
 async function fetchProfile(username) {
   const res = await fetch(
     `https://i.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
@@ -27,6 +52,7 @@ async function fetchProfile(username) {
 }
 
 async function snapshotAll(env) {
+  await ensureSchema(env);
   const { results } = await env.DB.prepare('SELECT username FROM accounts').all();
   const now = Math.floor(Date.now() / 1000);
   for (const { username } of results) {
@@ -90,6 +116,7 @@ export default {
 
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
+    if (url.pathname.startsWith('/api/')) await ensureSchema(env);
 
     if (url.pathname === '/' && req.method === 'GET') {
       return new Response(PAGE, { headers: { 'content-type': 'text/html; charset=utf-8' } });
