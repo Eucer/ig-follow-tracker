@@ -1,25 +1,22 @@
 # ig-follow-tracker
 
-Cloudflare Worker que rastrea cuentas de Instagram usando [HikerAPI](https://hikerapi.com):
+Rastrea cuentas de Instagram y muestra en una página (Cloudflare Worker + D1):
 
-- cada 5 minutos guarda seguidores, seguidos y posts;
-- cuando cambia el número de seguidos (y cada 6 h como revisión) descarga la lista
-  completa y la compara con la anterior;
-- la página muestra la gráfica y la actividad: "Empezó a seguir a @x", "Dejó de seguir a @y".
+- cada 5 minutos, seguidores, seguidos y posts;
+- cuando cambia el número de seguidos (y cada 6 h), la lista completa comparada con
+  la anterior: "Empezó a seguir a @x", "Dejó de seguir a @y".
 
 La primera descarga de la lista solo se guarda; los cambios se registran a partir de ahí.
 
-## Clave de HikerAPI (obligatoria)
+## De dónde salen los datos (elige una)
 
-1. Crea una cuenta en https://hikerapi.com y copia tu clave de acceso.
-2. En Cloudflare: el Worker → **Settings → Variables and Secrets → Add** →
-   tipo **Secret**, nombre `HIKERAPI_KEY`, valor tu clave → **Deploy**.
+| Fuente | Costo | Cómo |
+| --- | --- | --- |
+| **Colector propio** (recomendado) | Gratis | Script en Oracle Cloud gratis con una cuenta secundaria de Instagram. Guía: [`collector/README.md`](collector/README.md). Secreto `INGEST_TOKEN` en el Worker. |
+| HikerAPI | Pago por consulta | Secreto `HIKERAPI_KEY` en el Worker; el cron lee solo. |
 
-   (Desde la terminal: `npx wrangler secret put HIKERAPI_KEY`.)
-
-Gasto aproximado por cuenta rastreada: unas 8,640 consultas de perfil al mes
-(cada 5 min) más unas pocas páginas de lista cada vez que cambia y cada 6 h.
-Revisa los precios actuales en hikerapi.com.
+Usa solo una a la vez. Los secretos van en **Configuración → Variables y secretos**
+(la primera sección, no la de Compilaciones).
 
 No hay que crear nada más: en el primer deploy Cloudflare crea la base D1
 `ig-follow-tracker` en tu cuenta, y el Worker crea sus tablas y agrega `westcol`.
@@ -56,6 +53,6 @@ Para forzar una lectura sin esperar al cron:
 
 ## Si aparece "Último error"
 
-- `Falta el secreto HIKERAPI_KEY`: agrega el secreto (arriba).
+- Errores del colector propio: ver [`collector/README.md`](collector/README.md#problemas-comunes).
 - `HikerAPI 401/403`: clave incorrecta o sin saldo.
 - `Lista incompleta`: HikerAPI devolvió menos cuentas que el conteo; se reintenta solo.

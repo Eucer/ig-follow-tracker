@@ -1,6 +1,9 @@
 import PAGE from './page.html';
 
-// Datos de Instagram vía HikerAPI (https://hikerapi.com). Clave en el secreto HIKERAPI_KEY.
+// Dos fuentes de datos posibles:
+//  - Colector propio (collector/, en un servidor aparte) que envía los datos a /api/ingest
+//    con el secreto INGEST_TOKEN. Es la opción sin costo.
+//  - HikerAPI (https://hikerapi.com) desde el cron, si existe el secreto HIKERAPI_KEY.
 const HIKER = 'https://api.hikerapi.com';
 const USER_RE = /^[a-z0-9._]{1,30}$/;
 const MAX_PAGES = 60; // tope de páginas por descarga de lista (protege el gasto y el límite de subrequests)
@@ -89,6 +92,11 @@ async function fetchFollowing(env, userPk) {
 // Compara la lista nueva con la guardada y registra los cambios.
 async function syncFollowing(env, account, profile, now) {
   const { users, complete } = await fetchFollowing(env, profile.pk);
+  await applyFollowing(env, account, profile, users, complete, now);
+}
+
+// users: Map<pk, {username, full_name}>
+async function applyFollowing(env, account, profile, users, complete, now) {
   // Lista incompleta (o muy por debajo del conteo): no se compara, para no inventar "dejó de seguir".
   const tolerance = Math.max(5, Math.ceil(profile.following * 0.02));
   if (!complete || users.size < profile.following - tolerance) {
@@ -143,39 +151,100 @@ async function syncFollowing(env, account, profile, now) {
   for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
 }
 
-async function snapshotAll(env) {
-  await ensureSchema(env);
+async function recordProfile(env, username, p, now) {
+  await env.DB.batch([
+    env.DB.prepare('INSERT INTO snapshots (username, ts, followers, following, posts) VALUES (?, ?, ?, ?, ?)').bind(
+      username,
+      now,
+      p.followers,
+      p.following,
+      p.posts,
+    ),
+    env.DB.prepare('UPDATE accounts SET full_name = ?, pk = ?, last_error = NULL WHERE username = ?').bind(
+      p.fullName,
+      p.pk,
+      username,
+    ),
+  ]);
+}
+
+async function recordError(env, username, message, now) {
+  await env.DB.prepare('UPDATE accounts SET last_error = ? WHERE username = ?')
+    .bind(`${new Date(now * 1000).toISOString()} · ${message}`, username)
+    .run();
+}
+
+// La lista solo se descarga si cambió el conteo, si nunca se descargó o cada 6 h.
+function needsList(account, following, now) {
+  return (
+    account.list_synced_at == null ||
+    account.prev_following !== following ||
+    now - account.list_synced_at > LIST_RESYNC_SECONDS
+  );
+}
+
+async function trackedAccounts(env) {
   const { results } = await env.DB.prepare(
     `SELECT a.username, a.pk, a.list_synced_at,
             (SELECT following FROM snapshots WHERE username = a.username ORDER BY ts DESC LIMIT 1) AS prev_following
-       FROM accounts a`,
+       FROM accounts a ORDER BY a.added_at`,
   ).all();
+  return results;
+}
+
+// Lectura desde el cron con HikerAPI (solo si hay clave).
+async function snapshotAll(env) {
+  await ensureSchema(env);
+  if (!env.HIKERAPI_KEY) return;
   const now = Math.floor(Date.now() / 1000);
-  for (const account of results) {
+  for (const account of await trackedAccounts(env)) {
     try {
       const p = await fetchProfile(env, account.username);
-      await env.DB.batch([
-        env.DB.prepare(
-          'INSERT INTO snapshots (username, ts, followers, following, posts) VALUES (?, ?, ?, ?, ?)',
-        ).bind(account.username, now, p.followers, p.following, p.posts),
-        env.DB.prepare('UPDATE accounts SET full_name = ?, pk = ?, last_error = NULL WHERE username = ?').bind(
-          p.fullName,
-          p.pk,
-          account.username,
-        ),
-      ]);
-      // La lista solo se descarga si cambió el conteo, si nunca se descargó o cada 6 h.
-      const needList =
-        account.list_synced_at == null ||
-        account.prev_following !== p.following ||
-        now - account.list_synced_at > LIST_RESYNC_SECONDS;
-      if (needList) await syncFollowing(env, account, p, now);
+      await recordProfile(env, account.username, p, now);
+      if (needsList(account, p.following, now)) await syncFollowing(env, account, p, now);
     } catch (err) {
-      await env.DB.prepare('UPDATE accounts SET last_error = ? WHERE username = ?')
-        .bind(`${new Date(now * 1000).toISOString()} · ${err.message}`, account.username)
-        .run();
+      await recordError(env, account.username, err.message, now);
     }
   }
+}
+
+// Datos enviados por el colector propio.
+async function ingest(env, body) {
+  const now = Math.floor(Date.now() / 1000);
+  const username = String(body.username || '').toLowerCase();
+  const account = (await trackedAccounts(env)).find((a) => a.username === username);
+  if (!account) return { status: 404, error: 'Cuenta no rastreada' };
+  if (body.error) {
+    await recordError(env, username, String(body.error).slice(0, 300), now);
+    return { status: 200 };
+  }
+  const p = body.profile || {};
+  const profile = {
+    pk: String(p.pk ?? ''),
+    fullName: p.full_name ?? null,
+    followers: Number(p.followers),
+    following: Number(p.following),
+    posts: p.posts == null ? null : Number(p.posts),
+  };
+  if (!profile.pk || !Number.isFinite(profile.followers) || !Number.isFinite(profile.following)) {
+    return { status: 400, error: 'Perfil inválido' };
+  }
+  await recordProfile(env, username, profile, now);
+  if (Array.isArray(body.following)) {
+    const users = new Map(
+      body.following.map((u) => [String(u.pk), { username: u.username ?? null, full_name: u.full_name ?? null }]),
+    );
+    try {
+      await applyFollowing(env, account, profile, users, body.complete !== false, now);
+    } catch (err) {
+      await recordError(env, username, err.message, now);
+    }
+  }
+  return { status: 200 };
+}
+
+function collectorAuthorized(req, env) {
+  return Boolean(env.INGEST_TOKEN) && req.headers.get('authorization') === `Bearer ${env.INGEST_TOKEN}`;
 }
 
 const json = (data, status = 200) =>
@@ -234,7 +303,7 @@ export default {
       const now = Math.floor(Date.now() / 1000);
       const stale = accounts.some((a) => !a.ts || now - a.ts > 240);
       let refreshing = false;
-      if (stale) {
+      if (stale && env.HIKERAPI_KEY) {
         const last = await env.DB.prepare("SELECT value FROM meta WHERE key = 'last_manual_run'").first();
         if (!last || now - Number(last.value) > 60) {
           await env.DB.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('last_manual_run', ?)")
@@ -272,6 +341,28 @@ export default {
         );
       }
       return json({ ok: true });
+    }
+
+    // Colector propio: qué cuentas leer y si hace falta la lista
+    if (url.pathname === '/api/plan' && req.method === 'GET') {
+      if (!collectorAuthorized(req, env)) return json({ error: 'Token incorrecto' }, 401);
+      const accounts = await trackedAccounts(env);
+      return json({
+        list_resync_seconds: LIST_RESYNC_SECONDS,
+        accounts: accounts.map((a) => ({
+          username: a.username,
+          prev_following: a.prev_following,
+          list_synced_at: a.list_synced_at,
+        })),
+      });
+    }
+
+    if (url.pathname === '/api/ingest' && req.method === 'POST') {
+      if (!collectorAuthorized(req, env)) return json({ error: 'Token incorrecto' }, 401);
+      const body = await req.json().catch(() => null);
+      if (!body) return json({ error: 'JSON inválido' }, 400);
+      const r = await ingest(env, body);
+      return json(r.error ? { error: r.error } : { ok: true }, r.status);
     }
 
     if (url.pathname === '/api/run' && req.method === 'POST') {
