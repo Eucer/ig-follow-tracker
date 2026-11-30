@@ -1,17 +1,28 @@
 # ig-follow-tracker
 
-Cloudflare Worker que guarda cada 5 minutos los conteos públicos de Instagram
-(seguidores, seguidos y posts) de las cuentas que elijas, y sirve una página con:
+Cloudflare Worker que rastrea cuentas de Instagram usando [HikerAPI](https://hikerapi.com):
 
-- una tarjeta por cuenta con los números actuales y el cambio en 24 h;
-- una gráfica de seguidos y seguidores (6 h, 24 h, 7 d, 30 d);
-- una tabla de cambios en seguidos ("Siguió a 2", "Dejó de seguir a 1").
+- cada 5 minutos guarda seguidores, seguidos y posts;
+- cuando cambia el número de seguidos (y cada 6 h como revisión) descarga la lista
+  completa y la compara con la anterior;
+- la página muestra la gráfica y la actividad: "Empezó a seguir a @x", "Dejó de seguir a @y".
 
-Solo conteos: Instagram no muestra a quién sigue una cuenta sin iniciar sesión.
+La primera descarga de la lista solo se guarda; los cambios se registran a partir de ahí.
 
-No hay que crear nada a mano: en el primer deploy Cloudflare crea la base D1
-`ig-follow-tracker` en tu cuenta, y el Worker crea sus tablas y agrega `westcol`
-la primera vez que corre. El cron `*/5 * * * *` está en `wrangler.jsonc`.
+## Clave de HikerAPI (obligatoria)
+
+1. Crea una cuenta en https://hikerapi.com y copia tu clave de acceso.
+2. En Cloudflare: el Worker → **Settings → Variables and Secrets → Add** →
+   tipo **Secret**, nombre `HIKERAPI_KEY`, valor tu clave → **Deploy**.
+
+   (Desde la terminal: `npx wrangler secret put HIKERAPI_KEY`.)
+
+Gasto aproximado por cuenta rastreada: unas 8,640 consultas de perfil al mes
+(cada 5 min) más unas pocas páginas de lista cada vez que cambia y cada 6 h.
+Revisa los precios actuales en hikerapi.com.
+
+No hay que crear nada más: en el primer deploy Cloudflare crea la base D1
+`ig-follow-tracker` en tu cuenta, y el Worker crea sus tablas y agrega `westcol`.
 
 ## Publicar desde GitHub (sin terminal)
 
@@ -45,5 +56,6 @@ Para forzar una lectura sin esperar al cron:
 
 ## Si aparece "Último error"
 
-`Instagram respondió 401` o `429` significa que Instagram bloquea las peticiones
-desde los servidores de Cloudflare. Habría que pasar por un proxy o espaciar las lecturas.
+- `Falta el secreto HIKERAPI_KEY`: agrega el secreto (arriba).
+- `HikerAPI 401/403`: clave incorrecta o sin saldo.
+- `Lista incompleta`: HikerAPI devolvió menos cuentas que el conteo; se reintenta solo.

@@ -1,21 +1,41 @@
 import PAGE from './page.html';
 
-const IG_APP_ID = '936619743392459';
+// Datos de Instagram vía HikerAPI (https://hikerapi.com). Clave en el secreto HIKERAPI_KEY.
+const HIKER = 'https://api.hikerapi.com';
 const USER_RE = /^[a-z0-9._]{1,30}$/;
+const MAX_PAGES = 60; // tope de páginas por descarga de lista (protege el gasto y el límite de subrequests)
+const LIST_RESYNC_SECONDS = 6 * 3600; // revisión completa cada 6 h aunque el conteo no cambie
 
 const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS accounts (username TEXT PRIMARY KEY, added_at INTEGER NOT NULL, full_name TEXT, last_error TEXT)',
   'CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, ts INTEGER NOT NULL, followers INTEGER NOT NULL, following INTEGER NOT NULL, posts INTEGER)',
   'CREATE INDEX IF NOT EXISTS idx_snap_user_ts ON snapshots(username, ts)',
   'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)',
+  // Lista actual de cuentas seguidas por cada cuenta rastreada
+  'CREATE TABLE IF NOT EXISTS following (username TEXT NOT NULL, target_pk TEXT NOT NULL, target_username TEXT, target_full_name TEXT, first_seen INTEGER NOT NULL, PRIMARY KEY (username, target_pk))',
+  // Historial: quién empezó a seguir / dejó de seguir y cuándo
+  "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, ts INTEGER NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('follow','unfollow')), target_pk TEXT NOT NULL, target_username TEXT, target_full_name TEXT)",
+  'CREATE INDEX IF NOT EXISTS idx_events_user_ts ON events(username, ts)',
+];
+// Columnas añadidas después de la primera versión (ALTER falla si ya existen; se ignora)
+const ALTERS = [
+  'ALTER TABLE accounts ADD COLUMN pk TEXT',
+  'ALTER TABLE accounts ADD COLUMN list_synced_at INTEGER',
+  'ALTER TABLE accounts ADD COLUMN list_size INTEGER',
 ];
 const DEFAULT_ACCOUNTS = ['westcol'];
 let schemaReady = false;
 
-// Crea las tablas la primera vez y agrega las cuentas iniciales una sola vez.
 async function ensureSchema(env) {
   if (schemaReady) return;
   await env.DB.batch(SCHEMA.map((sql) => env.DB.prepare(sql)));
+  for (const sql of ALTERS) {
+    try {
+      await env.DB.prepare(sql).run();
+    } catch {
+      /* la columna ya existe */
+    }
+  }
   const seeded = await env.DB.prepare("SELECT value FROM meta WHERE key = 'seeded'").first();
   if (!seeded) {
     await env.DB.batch([
@@ -28,121 +48,131 @@ async function ensureSchema(env) {
   schemaReady = true;
 }
 
-const BROWSER_HEADERS = {
-  'User-Agent':
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
-  'Accept-Language': 'en-US,en;q=0.9',
-};
+async function hiker(env, path, params) {
+  if (!env.HIKERAPI_KEY) throw new Error('Falta el secreto HIKERAPI_KEY');
+  const url = new URL(path, HIKER);
+  for (const [k, v] of Object.entries(params)) if (v != null && v !== '') url.searchParams.set(k, v);
+  const res = await fetch(url, { headers: { 'x-access-key': env.HIKERAPI_KEY, accept: 'application/json' } });
+  if (!res.ok) {
+    const text = (await res.text().catch(() => '')).slice(0, 160);
+    throw new Error(`HikerAPI ${res.status}${text ? ` · ${text}` : ''}`);
+  }
+  return res.json();
+}
 
-function fromUser(user) {
-  if (!user) return null;
+async function fetchProfile(env, username) {
+  const user = await hiker(env, '/v1/user/by/username', { username });
+  if (!user?.pk) throw new Error('Perfil no encontrado');
   return {
+    pk: String(user.pk),
     fullName: user.full_name ?? null,
-    followers: user.edge_followed_by?.count ?? user.follower_count ?? 0,
-    following: user.edge_follow?.count ?? user.following_count ?? 0,
-    posts: user.edge_owner_to_timeline_media?.count ?? user.media_count ?? null,
+    followers: user.follower_count ?? 0,
+    following: user.following_count ?? 0,
+    posts: user.media_count ?? null,
   };
 }
 
-// "1,234" -> 1234, "1.2M" -> 1200000, "35.4K" -> 35400
-function parseCount(text) {
-  const m = String(text).trim().replace(/,/g, '').match(/^([\d.]+)\s*([KMB])?$/i);
-  if (!m) return null;
-  const mult = { K: 1e3, M: 1e6, B: 1e9 }[(m[2] || '').toUpperCase()] || 1;
-  return Math.round(parseFloat(m[1]) * mult);
+// Descarga la lista completa de seguidos. Devuelve Map<pk, {username, full_name}>.
+async function fetchFollowing(env, userPk) {
+  const out = new Map();
+  let cursor = null;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const data = await hiker(env, '/v1/user/following/chunk', { user_id: userPk, max_id: cursor });
+    const [users, next] = Array.isArray(data) ? data : [[], null];
+    for (const u of users || []) out.set(String(u.pk), { username: u.username ?? null, full_name: u.full_name ?? null });
+    if (!next) return { users: out, complete: true };
+    cursor = next;
+  }
+  return { users: out, complete: false };
 }
 
-// Tres formas de leer el perfil; se usa la primera que responda.
-const STRATEGIES = [
-  {
-    name: 'api-i',
-    async run(u) {
-      const res = await fetch(`https://i.instagram.com/api/v1/users/web_profile_info/?username=${u}`, {
-        headers: { ...BROWSER_HEADERS, 'x-ig-app-id': IG_APP_ID, Accept: 'application/json' },
-      });
-      if (!res.ok) throw new Error(String(res.status));
-      return fromUser((await res.json())?.data?.user);
-    },
-  },
-  {
-    name: 'api-www',
-    async run(u) {
-      const res = await fetch(`https://www.instagram.com/api/v1/users/web_profile_info/?username=${u}`, {
-        headers: {
-          ...BROWSER_HEADERS,
-          'x-ig-app-id': IG_APP_ID,
-          'X-Requested-With': 'XMLHttpRequest',
-          Referer: `https://www.instagram.com/${u}/`,
-          Accept: '*/*',
-        },
-      });
-      if (!res.ok) throw new Error(String(res.status));
-      return fromUser((await res.json())?.data?.user);
-    },
-  },
-  {
-    name: 'html',
-    async run(u) {
-      const res = await fetch(`https://www.instagram.com/${u}/`, {
-        headers: { ...BROWSER_HEADERS, Accept: 'text/html' },
-        redirect: 'manual',
-      });
-      if (res.status !== 200) throw new Error(String(res.status));
-      const html = await res.text();
-      // Conteo exacto si viene embebido en la página
-      const exact = (key) => html.match(new RegExp(`"${key}":\\{"count":(\\d+)\\}`))?.[1];
-      if (exact('edge_follow')) {
-        return {
-          fullName: null,
-          followers: Number(exact('edge_followed_by')),
-          following: Number(exact('edge_follow')),
-          posts: exact('edge_owner_to_timeline_media') ? Number(exact('edge_owner_to_timeline_media')) : null,
-        };
-      }
-      // Si no, la descripción: "1M Followers, 1,234 Following, 567 Posts - ..."
-      const desc = html.match(/<meta[^>]+(?:property|name)="(?:og:)?description"[^>]+content="([^"]+)"/i)?.[1] ?? '';
-      const m = desc.match(/([\d.,]+[KMB]?)\s+Followers?,\s*([\d.,]+[KMB]?)\s+Following,\s*([\d.,]+[KMB]?)\s+Posts?/i);
-      if (!m) throw new Error('sin conteos');
-      const name = html.match(/<meta[^>]+property="og:title"[^>]+content="([^"(]+)/i)?.[1]?.trim() ?? null;
-      return { fullName: name, followers: parseCount(m[1]), following: parseCount(m[2]), posts: parseCount(m[3]) };
-    },
-  },
-];
+// Compara la lista nueva con la guardada y registra los cambios.
+async function syncFollowing(env, account, profile, now) {
+  const { users, complete } = await fetchFollowing(env, profile.pk);
+  // Lista incompleta (o muy por debajo del conteo): no se compara, para no inventar "dejó de seguir".
+  const tolerance = Math.max(5, Math.ceil(profile.following * 0.02));
+  if (!complete || users.size < profile.following - tolerance) {
+    throw new Error(`Lista incompleta (${users.size} de ${profile.following}); se reintenta en la próxima lectura`);
+  }
 
-async function fetchProfile(username) {
-  const u = encodeURIComponent(username);
-  const failures = [];
-  for (const s of STRATEGIES) {
-    try {
-      const p = await s.run(u);
-      if (p && Number.isFinite(p.following)) return p;
-      failures.push(`${s.name}: sin datos`);
-    } catch (err) {
-      failures.push(`${s.name}: ${err.message}`);
+  const { results: stored } = await env.DB.prepare(
+    'SELECT target_pk, target_username, target_full_name FROM following WHERE username = ?',
+  )
+    .bind(account.username)
+    .all();
+  const before = new Map(stored.map((r) => [r.target_pk, r]));
+  const baseline = account.list_synced_at == null; // primera descarga: se guarda sin generar eventos
+
+  const stmts = [];
+  for (const [pk, u] of users) {
+    if (!before.has(pk)) {
+      stmts.push(
+        env.DB.prepare(
+          'INSERT OR REPLACE INTO following (username, target_pk, target_username, target_full_name, first_seen) VALUES (?, ?, ?, ?, ?)',
+        ).bind(account.username, pk, u.username, u.full_name, now),
+      );
+      if (!baseline) {
+        stmts.push(
+          env.DB.prepare(
+            "INSERT INTO events (username, ts, kind, target_pk, target_username, target_full_name) VALUES (?, ?, 'follow', ?, ?, ?)",
+          ).bind(account.username, now, pk, u.username, u.full_name),
+        );
+      }
     }
   }
-  throw new Error(`Instagram no respondió (${failures.join(' · ')})`);
+  for (const [pk, r] of before) {
+    if (!users.has(pk)) {
+      stmts.push(env.DB.prepare('DELETE FROM following WHERE username = ? AND target_pk = ?').bind(account.username, pk));
+      if (!baseline) {
+        stmts.push(
+          env.DB.prepare(
+            "INSERT INTO events (username, ts, kind, target_pk, target_username, target_full_name) VALUES (?, ?, 'unfollow', ?, ?, ?)",
+          ).bind(account.username, now, pk, r.target_username, r.target_full_name),
+        );
+      }
+    }
+  }
+  stmts.push(
+    env.DB.prepare('UPDATE accounts SET list_synced_at = ?, list_size = ? WHERE username = ?').bind(
+      now,
+      users.size,
+      account.username,
+    ),
+  );
+  // D1 limita el tamaño de cada batch; se envía por partes.
+  for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
 }
 
 async function snapshotAll(env) {
   await ensureSchema(env);
-  const { results } = await env.DB.prepare('SELECT username FROM accounts').all();
+  const { results } = await env.DB.prepare(
+    `SELECT a.username, a.pk, a.list_synced_at,
+            (SELECT following FROM snapshots WHERE username = a.username ORDER BY ts DESC LIMIT 1) AS prev_following
+       FROM accounts a`,
+  ).all();
   const now = Math.floor(Date.now() / 1000);
-  for (const { username } of results) {
+  for (const account of results) {
     try {
-      const p = await fetchProfile(username);
+      const p = await fetchProfile(env, account.username);
       await env.DB.batch([
         env.DB.prepare(
           'INSERT INTO snapshots (username, ts, followers, following, posts) VALUES (?, ?, ?, ?, ?)',
-        ).bind(username, now, p.followers, p.following, p.posts),
-        env.DB.prepare('UPDATE accounts SET full_name = ?, last_error = NULL WHERE username = ?').bind(
+        ).bind(account.username, now, p.followers, p.following, p.posts),
+        env.DB.prepare('UPDATE accounts SET full_name = ?, pk = ?, last_error = NULL WHERE username = ?').bind(
           p.fullName,
-          username,
+          p.pk,
+          account.username,
         ),
       ]);
+      // La lista solo se descarga si cambió el conteo, si nunca se descargó o cada 6 h.
+      const needList =
+        account.list_synced_at == null ||
+        account.prev_following !== p.following ||
+        now - account.list_synced_at > LIST_RESYNC_SECONDS;
+      if (needList) await syncFollowing(env, account, p, now);
     } catch (err) {
       await env.DB.prepare('UPDATE accounts SET last_error = ? WHERE username = ?')
-        .bind(`${new Date(now * 1000).toISOString()} · ${err.message}`, username)
+        .bind(`${new Date(now * 1000).toISOString()} · ${err.message}`, account.username)
         .run();
     }
   }
@@ -161,7 +191,7 @@ function authorized(req, env) {
 
 async function listAccounts(env) {
   const { results } = await env.DB.prepare(
-    `SELECT a.username, a.full_name, a.last_error, a.added_at,
+    `SELECT a.username, a.full_name, a.last_error, a.added_at, a.list_synced_at, a.list_size,
             s.ts, s.followers, s.following, s.posts,
             (SELECT followers FROM snapshots WHERE username = a.username AND ts <= unixepoch() - 86400 ORDER BY ts DESC LIMIT 1) AS followers_24h,
             (SELECT following FROM snapshots WHERE username = a.username AND ts <= unixepoch() - 86400 ORDER BY ts DESC LIMIT 1) AS following_24h
@@ -174,12 +204,15 @@ async function listAccounts(env) {
 
 async function history(env, username, hours) {
   const since = Math.floor(Date.now() / 1000) - hours * 3600;
-  const { results } = await env.DB.prepare(
-    'SELECT ts, followers, following, posts FROM snapshots WHERE username = ? AND ts >= ? ORDER BY ts',
-  )
-    .bind(username, since)
-    .all();
-  return results;
+  const [{ results: points }, { results: events }] = await env.DB.batch([
+    env.DB.prepare(
+      'SELECT ts, followers, following, posts FROM snapshots WHERE username = ? AND ts >= ? ORDER BY ts',
+    ).bind(username, since),
+    env.DB.prepare(
+      'SELECT ts, kind, target_username, target_full_name FROM events WHERE username = ? AND ts >= ? ORDER BY ts DESC LIMIT 500',
+    ).bind(username, since),
+  ]);
+  return { points, events };
 }
 
 export default {
@@ -197,8 +230,7 @@ export default {
 
     if (url.pathname === '/api/accounts' && req.method === 'GET') {
       const accounts = await listAccounts(env);
-      // Si alguna cuenta no tiene lectura en los últimos 4 min, lee ahora (sin esperar al cron).
-      // Como máximo una vez por minuto, para no golpear a Instagram en cada recarga.
+      // Si alguna cuenta no tiene lectura en los últimos 4 min, lee ahora (máximo una vez por minuto).
       const now = Math.floor(Date.now() / 1000);
       const stale = accounts.some((a) => !a.ts || now - a.ts > 240);
       let refreshing = false;
@@ -219,7 +251,7 @@ export default {
       const u = (url.searchParams.get('u') || '').toLowerCase();
       const hours = Math.min(Math.max(Number(url.searchParams.get('hours')) || 24, 1), 24 * 90);
       if (!USER_RE.test(u)) return json({ error: 'Usuario inválido' }, 400);
-      return json({ points: await history(env, u, hours) });
+      return json(await history(env, u, hours));
     }
 
     if (url.pathname === '/api/accounts' && (req.method === 'POST' || req.method === 'DELETE')) {
@@ -233,10 +265,11 @@ export default {
           .run();
         ctx.waitUntil(snapshotAll(env));
       } else {
-        await env.DB.batch([
-          env.DB.prepare('DELETE FROM accounts WHERE username = ?').bind(u),
-          env.DB.prepare('DELETE FROM snapshots WHERE username = ?').bind(u),
-        ]);
+        await env.DB.batch(
+          ['accounts', 'snapshots', 'following', 'events'].map((t) =>
+            env.DB.prepare(`DELETE FROM ${t} WHERE username = ?`).bind(u),
+          ),
+        );
       }
       return json({ ok: true });
     }
