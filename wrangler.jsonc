@@ -1,0 +1,16 @@
+{
+  "name": "ig-follow-tracker",
+  "main": "src/index.js",
+  "compatibility_date": "2025-11-01",
+  // Cada 5 minutos
+  "triggers": { "crons": ["*/5 * * * *"] },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "ig-follow-tracker",
+      "database_id": "919d6b03-e753-4427-9988-2f6f4410c66a"
+    }
+  ]
+  // Secreto opcional para agregar/quitar cuentas desde la página:
+  //   npx wrangler secret put ADMIN_TOKEN
+}

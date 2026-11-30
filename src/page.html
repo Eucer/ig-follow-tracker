@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Rastreador de seguidos</title>
+<style>
+  :root {
+    --bg: #fafafa; --surface: #fff; --border: #e5e5e5; --fg: #171717; --muted: #737373;
+    --accent: #2563eb; --up: #15803d; --up-bg: #f0fdf4; --down: #b91c1c; --down-bg: #fef2f2;
+    --line2: #a3a3a3;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0a0a0a; --surface: #141414; --border: #262626; --fg: #f5f5f5; --muted: #a3a3a3;
+      --accent: #60a5fa; --up: #4ade80; --up-bg: #052e16; --down: #f87171; --down-bg: #2a0a0a; --line2: #525252; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; -webkit-font-smoothing: antialiased; }
+  main { max-width: 960px; margin: 0 auto; padding: 32px 16px 64px; }
+  h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -0.01em; }
+  h2 { font-size: 15px; margin: 0 0 12px; }
+  .sub { color: var(--muted); margin: 0 0 24px; }
+  .num { font-variant-numeric: tabular-nums; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; margin-bottom: 24px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+  .acct { cursor: pointer; text-align: left; font: inherit; color: inherit; width: 100%;
+    transition: border-color .15s ease; }
+  .acct:hover { border-color: var(--line2); }
+  .acct[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .acct-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 12px; }
+  .handle { font-weight: 600; }
+  .name { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .stat-label { color: var(--muted); font-size: 12px; }
+  .stat-val { font-size: 18px; font-weight: 600; }
+  .delta { font-size: 12px; padding: 0 6px; border-radius: 4px; display: inline-block; }
+  .delta.up { color: var(--up); background: var(--up-bg); }
+  .delta.down { color: var(--down); background: var(--down-bg); }
+  .delta.zero { color: var(--muted); }
+  .meta { color: var(--muted); font-size: 12px; margin-top: 12px; }
+  .err { color: var(--down); font-size: 12px; margin-top: 8px; }
+  .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .seg button { border: 0; background: var(--surface); color: var(--muted); font: inherit; padding: 0 14px; min-height: 40px; cursor: pointer;
+    transition: background-color .15s ease, color .15s ease; }
+  .seg button[aria-pressed="true"] { background: var(--fg); color: var(--bg); }
+  .legend { display: flex; gap: 16px; color: var(--muted); font-size: 12px; }
+  .legend i { display: inline-block; width: 10px; height: 2px; vertical-align: middle; margin-right: 6px; }
+  svg { display: block; width: 100%; height: 240px; }
+  .empty { color: var(--muted); padding: 40px 0; text-align: center; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 4px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  td.r, th.r { text-align: right; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  input { font: inherit; color: var(--fg); background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    padding: 0 12px; min-height: 40px; flex: 1 1 180px; }
+  input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .btn { font: inherit; border: 1px solid var(--border); background: var(--surface); color: var(--fg); border-radius: 8px;
+    padding: 0 16px; min-height: 40px; cursor: pointer; transition: background-color .15s ease; }
+  .btn.primary { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+  .btn:hover { background: var(--bg); } .btn.primary:hover { opacity: .9; background: var(--fg); }
+  .msg { color: var(--muted); font-size: 12px; margin-top: 8px; min-height: 18px; }
+  section + section { margin-top: 16px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Rastreador de seguidos</h1>
+  <p class="sub">Conteos públicos de Instagram, tomados cada 5 minutos.</p>
+
+  <div class="grid" id="accounts"><div class="card empty">Cargando…</div></div>
+
+  <section class="card">
+    <div class="toolbar">
+      <h2 id="chart-title" style="margin:0">Evolución</h2>
+      <div class="seg" role="group" aria-label="Rango">
+        <button data-h="6">6 h</button><button data-h="24" aria-pressed="true">24 h</button><button data-h="168">7 d</button><button data-h="720">30 d</button>
+      </div>
+    </div>
+    <div class="toolbar" style="margin-bottom:4px">
+      <div class="legend"><span><i style="background:var(--accent)"></i>Seguidos</span><span><i style="background:var(--line2)"></i>Seguidores</span></div>
+      <span class="legend" id="chart-range"></span>
+    </div>
+    <div id="chart"></div>
+  </section>
+
+  <section class="card">
+    <h2>Cambios en seguidos</h2>
+    <div id="changes"></div>
+  </section>
+
+  <section class="card" id="admin" hidden>
+    <h2>Cuentas</h2>
+    <div class="row">
+      <input id="new-user" placeholder="Usuario de Instagram, ej. westcol" autocomplete="off" />
+      <button class="btn primary" id="add">Agregar</button>
+      <button class="btn" id="remove">Quitar seleccionada</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input id="token" type="password" placeholder="Clave de administrador" autocomplete="off" />
+    </div>
+    <div class="msg" id="admin-msg"></div>
+  </section>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const fmt = new Intl.NumberFormat('es');
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} },
+};
+let state = { accounts: [], selected: store.get('sel'), hours: 24 };
+
+function delta(now, before) {
+  if (now == null || before == null) return '<span class="delta zero">— 24 h</span>';
+  const d = now - before;
+  const cls = d > 0 ? 'up' : d < 0 ? 'down' : 'zero';
+  return `<span class="delta ${cls} num">${d > 0 ? '+' : ''}${fmt.format(d)} · 24 h</span>`;
+}
+const ago = (ts) => {
+  if (!ts) return 'sin datos todavía';
+  const m = Math.round((Date.now() / 1000 - ts) / 60);
+  return m < 1 ? 'hace menos de 1 min' : m < 60 ? `hace ${m} min` : `hace ${Math.round(m / 60)} h`;
+};
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+function renderAccounts() {
+  const el = $('#accounts');
+  if (!state.accounts.length) { el.innerHTML = '<div class="card empty">No hay cuentas.</div>'; return; }
+  el.innerHTML = state.accounts.map((a) => `
+    <button class="card acct" data-u="${esc(a.username)}" aria-pressed="${a.username === state.selected}">
+      <div class="acct-head"><span class="handle">@${esc(a.username)}</span><span class="name">${esc(a.full_name)}</span></div>
+      <div class="stats">
+        <div><div class="stat-label">Seguidos</div><div class="stat-val num">${a.following != null ? fmt.format(a.following) : '—'}</div>${delta(a.following, a.following_24h)}</div>
+        <div><div class="stat-label">Seguidores</div><div class="stat-val num">${a.followers != null ? fmt.format(a.followers) : '—'}</div>${delta(a.followers, a.followers_24h)}</div>
+        <div><div class="stat-label">Posts</div><div class="stat-val num">${a.posts != null ? fmt.format(a.posts) : '—'}</div></div>
+      </div>
+      <div class="meta">Actualizado ${ago(a.ts)}</div>
+      ${a.last_error ? `<div class="err">Último error: ${esc(a.last_error)}</div>` : ''}
+    </button>`).join('');
+  el.querySelectorAll('.acct').forEach((b) => b.addEventListener('click', () => {
+    state.selected = b.dataset.u; store.set('sel', state.selected); renderAccounts(); loadHistory();
+  }));
+}
+
+function line(points, key, x, y) {
+  return points.map((p, i) => `${i ? 'L' : 'M'}${x(p.ts).toFixed(1)},${y(p[key]).toFixed(1)}`).join('');
+}
+
+function renderChart(points) {
+  const el = $('#chart');
+  $('#chart-title').textContent = state.selected ? `Evolución de @${state.selected}` : 'Evolución';
+  if (points.length < 2) { el.innerHTML = '<div class="empty">Aún no hay suficientes datos. El primer punto llega en menos de 5 minutos.</div>'; $('#chart-range').textContent=''; return; }
+  const W = 900, H = 240, P = { l: 8, r: 8, t: 12, b: 12 };
+  const t0 = points[0].ts, t1 = points.at(-1).ts;
+  const x = (t) => P.l + ((t - t0) / Math.max(t1 - t0, 1)) * (W - P.l - P.r);
+  const scale = (key) => {
+    const v = points.map((p) => p[key]); let lo = Math.min(...v), hi = Math.max(...v);
+    if (lo === hi) { lo -= 1; hi += 1; }
+    return (val) => P.t + (1 - (val - lo) / (hi - lo)) * (H - P.t - P.b);
+  };
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Seguidos y seguidores en el tiempo">
+    <path d="${line(points, 'followers', x, scale('followers'))}" fill="none" stroke="var(--line2)" stroke-width="1.5" vector-effect="non-scaling-stroke"/>
+    <path d="${line(points, 'following', x, scale('following'))}" fill="none" stroke="var(--accent)" stroke-width="2" vector-effect="non-scaling-stroke"/>
+  </svg>`;
+  const f = (t) => new Date(t * 1000).toLocaleString('es', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const fol = points.map((p) => p.following);
+  $('#chart-range').textContent = `${f(t0)} → ${f(t1)} · seguidos ${fmt.format(Math.min(...fol))}–${fmt.format(Math.max(...fol))}`;
+}
+
+function renderChanges(points) {
+  const rows = [];
+  for (let i = 1; i < points.length; i++) {
+    const d = points[i].following - points[i - 1].following;
+    if (d !== 0) rows.push({ ts: points[i].ts, d, total: points[i].following });
+  }
+  const el = $('#changes');
+  if (!rows.length) { el.innerHTML = '<div class="empty">Sin cambios en seguidos en este rango.</div>'; return; }
+  el.innerHTML = `<table><thead><tr><th>Cuándo</th><th>Cambio</th><th class="r">Total seguidos</th></tr></thead><tbody>${
+    rows.reverse().map((r) => `<tr>
+      <td>${new Date(r.ts * 1000).toLocaleString('es', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</td>
+      <td><span class="delta ${r.d > 0 ? 'up' : 'down'} num">${r.d > 0 ? `Siguió a ${r.d}` : `Dejó de seguir a ${-r.d}`}</span></td>
+      <td class="r num">${fmt.format(r.total)}</td></tr>`).join('')
+  }</tbody></table>`;
+}
+
+async function loadAccounts() {
+  const r = await fetch('/api/accounts').then((r) => r.json());
+  state.accounts = r.accounts;
+  if (!state.accounts.some((a) => a.username === state.selected)) state.selected = state.accounts[0]?.username ?? null;
+  $('#admin').hidden = !r.canEdit;
+  renderAccounts();
+}
+async function loadHistory() {
+  if (!state.selected) { renderChart([]); renderChanges([]); return; }
+  const { points } = await fetch(`/api/history?u=${encodeURIComponent(state.selected)}&hours=${state.hours}`).then((r) => r.json());
+  renderChart(points); renderChanges(points);
+}
+async function refresh() { await loadAccounts(); await loadHistory(); }
+
+document.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => {
+  document.querySelectorAll('.seg button').forEach((x) => x.setAttribute('aria-pressed', x === b));
+  state.hours = Number(b.dataset.h); loadHistory();
+}));
+
+$('#token').value = store.get('tok') || '';
+async function admin(method, username) {
+  const tok = $('#token').value.trim(); store.set('tok', tok);
+  const res = await fetch('/api/accounts', { method, headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' }, body: JSON.stringify({ username }) });
+  const body = await res.json().catch(() => ({}));
+  $('#admin-msg').textContent = res.ok ? (method === 'POST' ? `@${username} agregada.` : `@${username} quitada.`) : (body.error || 'Error');
+  if (res.ok) { $('#new-user').value = ''; setTimeout(refresh, method === 'POST' ? 2500 : 0); }
+}
+$('#add').addEventListener('click', () => { const u = $('#new-user').value.trim().replace(/^@/, ''); if (u) admin('POST', u); });
+$('#new-user').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#add').click(); });
+$('#remove').addEventListener('click', () => { if (state.selected && confirm(`¿Quitar @${state.selected} y su historial?`)) admin('DELETE', state.selected); });
+
+refresh();
+setInterval(refresh, 60_000);
+</script>
+</body>
+</html>
